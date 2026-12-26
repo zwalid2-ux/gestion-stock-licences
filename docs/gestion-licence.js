@@ -278,9 +278,6 @@ async function readSnapshot() {
     !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(record.id) ||
     !/^[0-9a-f]{16}$/i.test(normalizeMachine(record.machineCode)) ||
     typeof record.installationId !== 'string' || !record.installationId.length ||
-    (record.installationAliases !== undefined && (!Array.isArray(record.installationAliases) ||
-      record.installationAliases.some(alias => typeof alias !== 'string' || !alias.length || alias.length > 128 ||
-        alias.toLocaleLowerCase() === record.installationId.toLocaleLowerCase()))) ||
     !Number.isInteger(record.revision) || record.revision < 0))
     throw Error('La base GitHub contient des installations invalides ; aucune modification ne sera faite.');
   rememberEnvelope(head, envelope);
@@ -456,8 +453,8 @@ async function load(manual = false) {
   } finally { loading = false; }
 }
 
-async function publishedPath(record, installationId = record.installationId) {
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(installationId)));
+async function publishedPath(record) {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(record.installationId)));
   const suffix = Array.from(hash.slice(0, 12), byte => byte.toString(16).padStart(2, '0')).join('').toUpperCase();
   return `licenses/${normalizeMachine(record.machineCode)}-${suffix}.lic`;
 }
@@ -468,12 +465,12 @@ async function signed(payload) {
   if (signature.length !== 64) throw Error('Signature ECDSA inattendue.');
   return `${url64(bytes)}.${url64(signature)}`;
 }
-async function publicationForInstallation(record, installationId) {
-  const path = await publishedPath(record, installationId);
+async function publication(record) {
+  const path = await publishedPath(record);
   if (record.status === 'Revoked')
     return { path, content: JSON.stringify({ status: 'revoked', revocationToken: await signed({
       LicenseId: record.id, MachineCode: normalizeMachine(record.machineCode),
-      InstallationId: installationId, GrantVersion: record.revision,
+      InstallationId: record.installationId, GrantVersion: record.revision,
       RevokedAtUtc: record.decidedAtUtc,
     }) }, null, 2) + '\n' };
   if (record.status !== 'Approved') return null;
@@ -485,18 +482,12 @@ async function publicationForInstallation(record, installationId) {
     : new Date(new Date(record.expiresAtUtc).getTime() - days * 86400000).toISOString();
   const token = await signed({
     LicenseId: record.id, MachineCode: normalizeMachine(record.machineCode),
-    InstallationId: installationId, IssuedAtUtc: issued,
+    InstallationId: record.installationId, IssuedAtUtc: issued,
     ExpiresAtUtc: days === null ? null : record.expiresAtUtc,
     Kind: record.kind, GrantVersion: record.revision,
     Features: effectiveFeatures(record) ?? null,
   });
   return { path, content: JSON.stringify({ status: 'active', token }, null, 2) + '\n' };
-}
-async function publication(record) {
-  const installationIds = [...new Set([record.installationId, ...(record.installationAliases || [])])];
-  const publications = await Promise.all(installationIds.map(installationId =>
-    publicationForInstallation(record, installationId)));
-  return publications.filter(Boolean);
 }
 
 async function commitSnapshot(records, published) {
@@ -509,7 +500,7 @@ async function commitSnapshot(records, published) {
   }
   const snapshot = await encrypt(records);
   const files = [{ path: DATABASE, content: JSON.stringify(snapshot, null, 2) + '\n' }];
-  if (published) files.push(...(Array.isArray(published) ? published : [published]));
+  if (published) files.push(published);
   const parent = await github('GET', `/git/commits/${headSha}`);
   const entries = [];
   for (const file of files) {
@@ -593,7 +584,7 @@ function render() {
   const duplicates = new Map();
   for (const record of items.filter(x => !x.archived)) {
     if (!duplicates.has(record.machineCode)) duplicates.set(record.machineCode, new Set());
-    duplicates.get(record.machineCode).add(record.id);
+    duplicates.get(record.machineCode).add(record.installationId);
   }
   const visible = items.filter(x => ($('#archived').checked || !x.archived) &&
     (!filter || status(x) === filter) && (!kind || x.kind === kind) &&
@@ -627,8 +618,7 @@ function render() {
         <small>Demande : ${date(x.requestedAtUtc)}</small><br>
         <small>🏷 ${esc(DOMAINS[x.domain] || 'Domaine non précisé')} · ⚙️ ${esc(featuresSummary(x))}</small></td>
       <td data-label="Machine"><code>${esc(x.machineCode)}</code><br>
-        <small>${esc(x.deviceName || 'Poste non signalé')} · ${esc(x.installationId)}${x.installationAliases?.length
-          ? ` · ${x.installationAliases.length + 1} installations` : ''}</small>
+        <small>${esc(x.deviceName || 'Poste non signalé')} · ${esc(x.installationId)}</small>
         ${duplicate ? '<br><span class="duplicate-note">Doublon possible</span>' : ''}
         ${x.archived ? '<br><b>Archivée</b>' : ''}</td>
       <td data-label="Vu" class="seen">${date(x.lastSeenAtUtc)}<small>${ago(x.lastSeenAtUtc)}</small></td>
@@ -676,10 +666,8 @@ async function addRequest() {
     if (code.features != null && (!Array.isArray(code.features) ||
         code.features.some(feature => !FEATURES.some(item => item[0] === feature))))
       throw Error("Une option demandée n'est pas connue.");
-    const existing = items.find(x => !x.archived && ['Pending', 'Approved'].includes(x.status) &&
-      normalizeMachine(x.machineCode) === machineCode);
-    if (existing && [existing.installationId, ...(existing.installationAliases || [])]
-        .some(id => id.toLocaleLowerCase() === installationId.toLocaleLowerCase()))
+    if (items.some(x => !x.archived && normalizeMachine(x.machineCode) === machineCode &&
+        x.installationId === installationId))
       throw Error('Cette installation existe déjà ; utilisez sa ligne pour accorder ou révoquer la licence.');
     const record = {
       id: crypto.randomUUID(), machineCode, installationId,
@@ -692,22 +680,13 @@ async function addRequest() {
       lastSeenAtUtc: null, clientLicenseStatus: 'Unknown', history: [],
     };
     if (await change(async next => {
-      const existing = next.find(x => !x.archived && ['Pending', 'Approved'].includes(x.status) &&
-        normalizeMachine(x.machineCode) === machineCode);
-      if (existing) {
-        if ([existing.installationId, ...(existing.installationAliases || [])]
-            .some(id => id.toLocaleLowerCase() === installationId.toLocaleLowerCase()))
-          throw Error('Cette installation existe déjà ; utilisez sa ligne pour accorder ou révoquer la licence.');
-        existing.installationAliases = [...new Set([...(existing.installationAliases || []), installationId])];
-        return existing.status === 'Approved' ? publication(existing) : null;
-      }
       if (next.some(x => !x.archived && normalizeMachine(x.machineCode) === machineCode &&
           x.installationId === installationId))
         throw Error('Cette installation existe déjà ; utilisez sa ligne pour accorder ou révoquer la licence.');
       next.unshift(record);
       return null;
     },
-      'Demande enregistrée ou installation associée à la licence machine existante.')) {
+      'Demande enregistrée sur GitHub ; le poste peut rester hors ligne jusqu’à la décision.')) {
       $('#requestBox').close();
       $('#requestCode').value = '';
     }
@@ -807,7 +786,7 @@ function details(id) {
       <input type="checkbox" class="feature" value="${code}" ${granted == null || granted.includes(code) ? 'checked' : ''}>
       ${esc(label)}${requested && !requested.includes(code) ? ' <small>(non demandée)</small>' : ''}</label>`).join('');
   $('#detailText').textContent =
-    `ID de demande : ${record.id}\nMachine : ${record.machineCode}\nInstallations : ${[record.installationId, ...(record.installationAliases || [])].join(', ')}` +
+    `ID de demande : ${record.id}\nMachine : ${record.machineCode}\nInstallation : ${record.installationId}` +
     `\nPoste : ${record.deviceName || '-'}\nDomaine : ${DOMAINS[record.domain] || '-'}` +
     `\nLicence : ${kindLabel(record)}\nÉtat : ${labels[status(record)] || status(record)} — version ${record.revision}` +
     `\nPremière demande : ${date(record.requestedAtUtc)}\nDécidée : ${date(record.decidedAtUtc)}` +
